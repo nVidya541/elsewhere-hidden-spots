@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowRight, Bookmark, Compass, Download, Heart, MapPin, MessageCircle, Navigation, Search, Send, Share2, Sparkles, ThumbsUp } from "lucide-react";
 
 const API = import.meta.env.VITE_API_URL || "";
