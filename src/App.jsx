@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowRight, Bookmark, Compass, Heart, MapPin, MessageCircle, Navigation, Search, Send, Sparkles, ThumbsUp } from "lucide-react";
+import { ArrowRight, Bookmark, Compass, Download, Heart, MapPin, MessageCircle, Navigation, Search, Send, Share2, Sparkles, ThumbsUp } from "lucide-react";
 
 const API = import.meta.env.VITE_API_URL || "";
 const categories = ["All spots", "Nature", "History", "Art & culture", "Local favorites"];
@@ -7,6 +7,64 @@ const categories = ["All spots", "Nature", "History", "Art & culture", "Local fa
 function localKey(placeId) { return `elsewhere-notes-${placeId}`; }
 function readLocalNotes(placeId) { return JSON.parse(localStorage.getItem(localKey(placeId)) || "[]"); }
 function writeLocalNotes(placeId, notes) { localStorage.setItem(localKey(placeId), JSON.stringify(notes)); }
+function safeOsmUrl(value, fallback) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "www.openstreetmap.org" ? url.toString() : fallback;
+  } catch {
+    return fallback;
+  }
+}
+function safeWikipediaUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname.endsWith(".wikipedia.org") ? url.toString() : "";
+  } catch {
+    return "";
+  }
+}
+function sharedPlaceFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const id = params.get("place");
+  const name = params.get("name");
+  const latValue = params.get("lat");
+  const lonValue = params.get("lon");
+  const lat = Number(latValue);
+  const lon = Number(lonValue);
+  if (!id || !name || latValue === null || lonValue === null || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const [type, ...osmId] = id.replace(/^osm-/, "").split("-");
+  return {
+    id, name, category: params.get("category") || "Local spot",
+    description: params.get("description") || "",
+    address: params.get("address") || "",
+    lat, lon, distance_km: Number(params.get("distance")) || 0,
+    source: "OpenStreetMap",
+    osm_url: safeOsmUrl(params.get("map"), `https://www.openstreetmap.org/${type}/${osmId.join("-")}`),
+    wikipedia_url: safeWikipediaUrl(params.get("reference")),
+  };
+}
+function placeShareUrl(place) {
+  const url = new URL(window.location.href);
+  url.search = new URLSearchParams({
+    place: place.id,
+    name: place.name,
+    category: place.category || "Local spot",
+    description: place.description || "",
+    address: place.address || "",
+    lat: String(place.lat),
+    lon: String(place.lon),
+    distance: String(place.distance_km || 0),
+    map: place.osm_url || "",
+    reference: place.wikipedia_url || "",
+  }).toString();
+  url.hash = "";
+  return url.toString();
+}
+function csvCell(value, untrustedText = false) {
+  let text = String(value ?? "");
+  if (untrustedText && /^[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
 function actorId() {
   let id = localStorage.getItem("elsewhere-visitor");
   if (!id) { id = crypto.randomUUID(); localStorage.setItem("elsewhere-visitor", id); }
@@ -46,9 +104,10 @@ async function findPlaces(query) {
 }
 
 function App() {
-  const [destination, setDestination] = useState("");
-  const [places, setPlaces] = useState([]);
-  const [selected, setSelected] = useState(null);
+  const [initialSharedPlace] = useState(sharedPlaceFromUrl);
+  const [destination, setDestination] = useState(() => initialSharedPlace?.address || initialSharedPlace?.name || "");
+  const [places, setPlaces] = useState(() => initialSharedPlace ? [initialSharedPlace] : []);
+  const [selected, setSelected] = useState(initialSharedPlace);
   const [category, setCategory] = useState("All spots");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -58,6 +117,7 @@ function App() {
   const [text, setText] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
   const [saved, setSaved] = useState(() => JSON.parse(localStorage.getItem("elsewhere-saved") || "[]"));
+  const [status, setStatus] = useState("");
 
   const search = async e => {
     e?.preventDefault();
@@ -73,12 +133,69 @@ function App() {
     } finally { setLoading(false); }
   };
   const loadThread = async place => {
-    setSelected(place); setSummary("");
+    setSelected(place); setSummary(""); setReviews([]);
+  };
+  useEffect(() => {
+    if (!selected) return undefined;
+    let active = true;
+    setReviews([]);
+    const loadNotes = async () => {
+      try {
+        const response = await fetch(`${API}/api/places/${encodeURIComponent(selected.id)}/reviews`);
+        if (response.ok) {
+          const notes = await response.json();
+          if (active) setReviews(notes);
+          return;
+        }
+      } catch { /* use local notes when running the static portfolio demo */ }
+      if (active) setReviews(readLocalNotes(selected.id));
+    };
+    loadNotes();
+    return () => { active = false; };
+  }, [selected?.id]);
+
+  const sharePlace = async place => {
+    const url = placeShareUrl(place);
     try {
-      const response = await fetch(`${API}/api/places/${encodeURIComponent(place.id)}/reviews`);
-      if (response.ok) { setReviews(await response.json()); return; }
-    } catch { /* use local notes when running the static portfolio demo */ }
-    setReviews(readLocalNotes(place.id));
+      if (navigator.share) {
+        await navigator.share({ title: place.name, text: `Explore ${place.name}`, url });
+        setStatus("Place shared.");
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setStatus("Share link copied to clipboard.");
+      } else {
+        throw new Error("Sharing is not available in this browser.");
+      }
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      setError(error.message || "Could not share this place.");
+    }
+  };
+  const exportSavedPlaces = () => {
+    const columns = ["Name", "Category", "Address", "Latitude", "Longitude", "Distance (km)", "Map link", "Share link"];
+    const rows = saved.map(place => [
+      csvCell(place.name, true), csvCell(place.category, true), csvCell(place.address, true),
+      csvCell(place.lat), csvCell(place.lon), csvCell(place.distance_km),
+      csvCell(place.osm_url || "", true), csvCell(placeShareUrl(place), true),
+    ]);
+    const content = [columns.map(value => csvCell(value)).join(","), ...rows.map(row => row.join(","))].join("\r\n");
+    const blobUrl = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = "elsewhere-saved-places.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    setStatus(`Exported ${saved.length} saved ${saved.length === 1 ? "place" : "places"}.`);
+  };
+  const showSavedPlaces = () => {
+    setPlaces(saved);
+    setCategory("Local favorites");
+    setDestination("Saved places");
+    setSelected(saved[0] || null);
+    setError("");
+    setStatus(saved.length ? "" : "Save places while exploring to see them here.");
   };
   const getGuide = async () => {
     if (!selected) return;
@@ -142,7 +259,7 @@ function App() {
   });
 
   return <div className="travel-app">
-    <header className="top"><a className="logo" href="#"><span><Compass size={21}/></span>elsewhere</a><nav><a className="current">Explore</a><a href="#community">Community</a><a href="#about">How it works</a></nav><button className="saved-top" onClick={() => setCategory("Local favorites")}><Bookmark size={15}/> Saved <b>{saved.length}</b></button></header>
+    <header className="top"><a className="logo" href="#"><span><Compass size={21}/></span>elsewhere</a><nav><a className="current">Explore</a><a href="#community">Community</a><a href="#about">How it works</a></nav><div className="top-actions"><button className="saved-top" onClick={showSavedPlaces}><Bookmark size={15}/> Saved <b>{saved.length}</b></button><button className="export-top" onClick={exportSavedPlaces} disabled={!saved.length}><Download size={15}/> Export</button></div></header>
     <main>
       <section className="hero">
         <div className="hero-copy"><p className="kicker"><span></span> TRAVEL WITH A LITTLE MORE CURIOSITY</p><h1>Find the places<br/>between the <em>highlights.</em></h1><p className="hero-sub">Skip the obvious. Find small gardens, quiet viewpoints, neighborhood art, and local stories—grounded in open map data and community tips.</p>
@@ -155,6 +272,7 @@ function App() {
         <div className="result-heading"><div><p className="kicker">GO A LITTLE FURTHER</p><h2>{places.length ? `Around ${destination}` : "Places with a story"}</h2></div><div className="result-count">{places.length} {places.length === 1 ? "place" : "places"} {places.length ? "found" : "to discover"}</div></div>
         <div className="category-row">{categories.map(item => <button key={item} className={category === item ? "chosen" : ""} onClick={() => setCategory(item)}>{item}</button>)}</div>
         {error && <div className="error">{error}</div>}
+        {status && <div className="status" role="status">{status}</div>}
         {!places.length && !loading && !error && <div className="empty-state"><div><Compass size={29}/></div><strong>Pick a place to begin exploring</strong><p>Search a destination to discover nearby parks, heritage sites, viewpoints, and community-added tips.</p></div>}
         {loading && <div className="loading">Finding places around {destination}…</div>}
         <div className="place-layout">
@@ -164,7 +282,7 @@ function App() {
           </button>)}</div>
           {selected && <aside className="place-detail" id="community">
             <div className="detail-map"><div className="map-grid"></div><span className="map-pin"><MapPin size={22} fill="currentColor"/></span><span className="map-caption">Mapped with OpenStreetMap</span></div>
-            <div className="detail-body"><p className="place-label">{selected.category} · Open data</p><h3>{selected.name}</h3><p>{selected.description || selected.address}</p><div className="detail-actions"><a href={selected.osm_url} target="_blank" rel="noreferrer">Open map <ArrowRight size={14}/></a>{selected.wikipedia_url && <a href={selected.wikipedia_url} target="_blank" rel="noreferrer">Reference <ArrowRight size={14}/></a>}<button onClick={getGuide}><Sparkles size={14}/> Local guide</button></div>
+            <div className="detail-body"><p className="place-label">{selected.category} · Open data</p><h3>{selected.name}</h3><p>{selected.description || selected.address}</p><div className="detail-actions"><a href={selected.osm_url} target="_blank" rel="noreferrer">Open map <ArrowRight size={14}/></a>{selected.wikipedia_url && <a href={selected.wikipedia_url} target="_blank" rel="noreferrer">Reference <ArrowRight size={14}/></a>}<button onClick={getGuide}><Sparkles size={14}/> Local guide</button><button onClick={() => sharePlace(selected)}><Share2 size={14}/> Share place</button></div>
               {summary && <div className="guide-box">{summary}</div>}
               <form className="tip-form" onSubmit={postTip}><label>Share a local tip</label><input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" required/><textarea value={text} onChange={e => setText(e.target.value)} placeholder="What should visitors know?" required/><input type="url" value={sourceUrl} onChange={e => setSourceUrl(e.target.value)} placeholder="Optional public blog/article link"/><button><Send size={14}/> Post to this place</button></form>
               <div className="thread-title"><strong>Community thread</strong><span>{reviews.length} notes</span></div>

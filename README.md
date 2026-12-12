@@ -7,7 +7,8 @@ A React + FastAPI destination discovery app that surfaces nearby public places a
 - Geocode a destination with OpenStreetMap Nominatim.
 - Search nearby tourism, historic, park, natural, and viewpoint features through Overpass.
 - Show map links, source attribution, tags, and approximate distances.
-- Save places in the browser.
+- Save places in the browser and export a CSV with map and share links.
+- Share a link to one place that opens directly to its map details and community thread.
 - Add item-specific local tips and reactions. The API persists shared discussions; the static demo stores them in that browser.
 - Generate a cautious place guide with LangGraph + LangChain when an LLM key is configured. Without a key, it only summarizes OSM metadata.
 - Includes an optional PyTorch place-relevance model trained on consented first-party feedback; it does not claim hiddenness or safety from weak proxy signals.
@@ -53,7 +54,7 @@ Copy-Item .env.example .env
 npm run dev
 ```
 
-Search a city or neighborhood. The Vite app reads `VITE_API_URL` from `.env` to connect to FastAPI. Configure `OPENAI_API_KEY` in `api/.env` to enable LLM-generated grounded travel notes. Never commit API keys.
+Search a city or neighborhood. The Vite app reads `VITE_API_URL` from `.env` to connect to FastAPI. Saved places persist in that browser's local storage; community tips and reactions are stored by the API in PostgreSQL when `DATABASE_URL` is set, or in local SQLite during development. Browser-local saves are not synchronized across browsers or devices. The included Render blueprint provisions PostgreSQL for shared community threads. Configure `OPENAI_API_KEY` in `api/.env` to enable LLM-generated grounded travel notes. Never commit API keys.
 
 ## Tests
 
@@ -65,4 +66,11 @@ pytest -q
 
 ## Deployment
 
-GitHub Pages workflow deploys the static UI; `render.yaml` describes the API service. Set `VITE_API_URL` at build time, set `CORS_ORIGINS` to the site origin, use a managed persistent database for shared community threads, and keep model/API keys in the host's secret manager.
+The GitHub Pages workflow keeps the UI live. The `render.yaml` blueprint provisions PostgreSQL and deploys the FastAPI backend (Render paid plans required).
+
+1. In Render, create a Blueprint from this repository and deploy `render.yaml`.
+2. Set `CORS_ORIGINS` on the API service to `https://nvidya541.github.io`.
+3. Copy the API service's public URL. In the GitHub repository settings, add an Actions variable named `VITE_API_URL` with that base URL (no trailing slash).
+4. Run the **Deploy Elsewhere UI** workflow again so the frontend is built with its API URL.
+
+The API health check and discussion endpoints are available after deployment. Without an API URL configured, tips are stored only in that browser and are not shared; never present that fallback as shared persistence. Optional OpenAI API keys can be added in Render's secret settings.

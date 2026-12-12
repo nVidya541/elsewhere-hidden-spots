@@ -16,24 +16,54 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 DB_PATH = os.getenv("ELSEWHERE_DB_PATH", "elsewhere.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 USER_AGENT = os.getenv("APP_USER_AGENT", "ElsewherePortfolio/1.0 (contact: srividyarani.narala@csueastbay.edu)")
+
+
+def execute_sql(connection: Any, query: str, params: tuple[Any, ...] = ()) -> Any:
+    if DATABASE_URL:
+        query = query.replace("?", "%s")
+    return connection.execute(query, params)
+
+
+def table_columns(connection: Any, table: str) -> set[str]:
+    if DATABASE_URL:
+        rows = execute_sql(
+            connection,
+            "SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?",
+            (table,),
+        ).fetchall()
+    else:
+        rows = execute_sql(connection, f"PRAGMA table_info({table})").fetchall()
+    return {row["name"] for row in rows}
+
+
 @contextmanager
 def db():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        connection = psycopg.connect(DATABASE_URL.replace("postgres://", "postgresql://", 1), row_factory=dict_row)
+    else:
+        connection = sqlite3.connect(DB_PATH)
+        connection.row_factory = sqlite3.Row
     try:
         yield connection
         connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
 
 def init_db() -> None:
     with db() as connection:
-        connection.executescript(
-            """
+        id_type = "SERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        statements = f"""
             CREATE TABLE IF NOT EXISTS reviews (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_type},
                 place_id TEXT NOT NULL,
                 display_name TEXT NOT NULL,
                 text TEXT NOT NULL,
@@ -41,14 +71,14 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS reactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_type},
                 review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
                 reaction TEXT NOT NULL,
                 actor_key TEXT NOT NULL,
                 UNIQUE(review_id, reaction, actor_key)
             );
             CREATE TABLE IF NOT EXISTS feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_type},
                 place_id TEXT NOT NULL,
                 distance_km REAL NOT NULL,
                 tag_count INTEGER NOT NULL,
@@ -59,10 +89,12 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
             """
-        )
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(reviews)")}
+        for statement in statements.split(";"):
+            if statement.strip():
+                execute_sql(connection, statement)
+        columns = table_columns(connection, "reviews")
         if "source_url" not in columns:
-            connection.execute("ALTER TABLE reviews ADD COLUMN source_url TEXT")
+            execute_sql(connection, "ALTER TABLE reviews ADD COLUMN source_url TEXT")
 
 
 @asynccontextmanager
@@ -208,16 +240,16 @@ async def search_places(q: str, radius_m: int = 5000) -> dict[str, Any]:
     items.sort(key=lambda item: (item["distance_km"], item["name"].lower()))
     with db() as connection:
         for item in items:
-            item["community_count"] = connection.execute(
-                "SELECT COUNT(*) FROM reviews WHERE place_id = ?", (item["id"],)
-            ).fetchone()[0]
+            item["community_count"] = execute_sql(
+                connection, "SELECT COUNT(*) AS count FROM reviews WHERE place_id = ?", (item["id"],)
+            ).fetchone()["count"]
     return {"items": items, "destination": center.get("display_name", q), "source": "OpenStreetMap"}
 
 
 @app.get("/api/places/{place_id}/reviews")
 def get_reviews(place_id: str) -> list[dict[str, Any]]:
     with db() as connection:
-        rows = connection.execute(
+        rows = execute_sql(connection,
             """SELECT r.*, COUNT(x.id) AS reactions
                FROM reviews r LEFT JOIN reactions x ON x.review_id = r.id
                WHERE r.place_id = ? GROUP BY r.id ORDER BY r.created_at DESC""",
@@ -229,25 +261,25 @@ def get_reviews(place_id: str) -> list[dict[str, Any]]:
 @app.post("/api/places/{place_id}/reviews")
 def add_review(place_id: str, review: ReviewInput) -> dict[str, Any]:
     with db() as connection:
-        cursor = connection.execute(
-            "INSERT INTO reviews (place_id, display_name, text, source_url, created_at) VALUES (?, ?, ?, ?, ?)",
+        cursor = execute_sql(connection,
+            "INSERT INTO reviews (place_id, display_name, text, source_url, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
             (place_id, review.display_name.strip(), review.text.strip(), review.source_url, datetime.now(timezone.utc).isoformat()),
         )
-        row = connection.execute("SELECT * FROM reviews WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        row = execute_sql(connection, "SELECT * FROM reviews WHERE id = ?", (cursor.fetchone()["id"],)).fetchone()
     return {**dict(row), "reactions": 0, "tip_type": review.tip_type}
 
 
 @app.post("/api/reviews/{review_id}/reactions")
 def react_to_review(review_id: int, reaction: ReactionInput) -> dict[str, Any]:
     with db() as connection:
-        exists = connection.execute("SELECT id FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        exists = execute_sql(connection, "SELECT id FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not exists:
             raise HTTPException(404, "Review not found.")
-        connection.execute(
-            "INSERT OR IGNORE INTO reactions (review_id, reaction, actor_key) VALUES (?, ?, ?)",
+        execute_sql(connection,
+            "INSERT INTO reactions (review_id, reaction, actor_key) VALUES (?, ?, ?) ON CONFLICT(review_id, reaction, actor_key) DO NOTHING",
             (review_id, reaction.reaction, reaction.actor_key),
         )
-        counts = connection.execute(
+        counts = execute_sql(connection,
             "SELECT reaction, COUNT(*) AS count FROM reactions WHERE review_id = ? GROUP BY reaction", (review_id,)
         ).fetchall()
     return {item["reaction"]: item["count"] for item in counts}
@@ -256,7 +288,7 @@ def react_to_review(review_id: int, reaction: ReactionInput) -> dict[str, Any]:
 @app.post("/api/places/feedback")
 def record_feedback(feedback: FeedbackInput) -> dict[str, str]:
     with db() as connection:
-        connection.execute(
+        execute_sql(connection,
             """INSERT INTO feedback
                (place_id, distance_km, tag_count, has_description, community_notes, has_wikipedia, relevant, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
